@@ -669,7 +669,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopped background commands remain available for five minutes so you can check their output and exit code. They stay marked as killed instead of changing to done.
 - Checking for new command output after reading only the latest lines no longer repeats older output. Checks also keep their place when an oversized log has its oldest output removed, and report when output was discarded.
 - Reading command output while an oversized log is being shortened no longer returns a partially rewritten log. Commands are marked done only after their final output has been saved, including when the log was shortened during the run.
-## [Unreleased]
+## [This Fork]
 
 ### Added
 
