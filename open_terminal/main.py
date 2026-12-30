@@ -1,6 +1,7 @@
 import asyncio
 from importlib.metadata import version as _pkg_version
 import fnmatch
+import hashlib
 import heapq
 import json
 import logging
@@ -40,6 +41,7 @@ from open_terminal.env import API_KEY, BINARY_FILE_MIME_PREFIXES, CORS_ALLOWED_O
 from open_terminal.env import sanitized_environ
 from open_terminal.utils.runner import PipeRunner, ProcessRunner, create_runner, read_pty, write_pty, PtyRunner, windows_command_shell
 from open_terminal.utils.fs import UserFS, FullFileResponse as FileResponse, TemporaryFileResponse, edit_patch, text_file_response, line_range_offsets
+from open_terminal.utils.diff_parser import apply_diff as _apply_unified_diff, parse_unified_diff
 from open_terminal.utils.limits import (CHUNK_SIZE, NormalizeNullQueryMiddleware, run_io, run_worker)
 from open_terminal.utils.file_compare import CompareRequest, run_comparison
 from open_terminal.utils.git import GitRepository
@@ -365,6 +367,14 @@ class ReplaceRequest(BaseModel):
         ...,
         description="List of find-and-replace operations to apply sequentially.",
     )
+    expect_hash: str = Field(
+        ...,
+        description=(
+            "SHA-256 hex digest of the file's raw bytes from the last read "
+            "(read_file or compute_hash). If the file has changed since, the "
+            "edit is rejected with HTTP 409 instead of corrupting a stale view."
+        ),
+    )
 
 
 class SkillSummary(BaseModel):
@@ -399,9 +409,13 @@ class ReplaceLinesRequest(BaseModel):
         "",
         description="Replacement text for the range. An empty string deletes the range.",
     )
-    expect: Optional[str] = Field(
-        None,
-        description="Optional expected current content of lines [start_line..end_line]. When provided, the edit aborts if the live file's lines differ, protecting against stale line numbers.",
+    expect_hash: str = Field(
+        ...,
+        description=(
+            "SHA-256 hex digest of the file's raw bytes from the last read "
+            "(read_file or compute_hash). If the file has changed since, the "
+            "edit is rejected with HTTP 409 instead of corrupting a stale view."
+        ),
     )
 
 
@@ -996,6 +1010,93 @@ async def compare_files(http_request: Request, payload: CompareRequest, fs: User
     return await run_comparison(http_request, payload, fs, cwd)
 
 
+def _hash_bytes(data: bytes) -> str:
+    """SHA-256 hex digest of raw file bytes — the drift guard's canonical basis.
+
+    Every hash issued by read_file / compute_hash / edit responses and every
+    expect_hash check uses this, so a hash from one endpoint always verifies
+    at another (including CRLF files, whose text-mode reads would otherwise
+    translate \r\n to \n and change the digest).
+    """
+    return hashlib.sha256(data).hexdigest()
+
+
+async def _read_text_bytes(fs, target: str) -> tuple[str, bytes]:
+    """Read a file as (decoded_text, raw_bytes) without newline translation.
+
+    Decoding explicitly from raw bytes preserves \r\n in CRLF files, unlike
+    text-mode reads. Raises UnicodeDecodeError for non-UTF-8 content.
+    """
+    raw = await fs.read(target)
+    return raw.decode("utf-8"), raw
+
+
+def _check_expect_hash(requested: str | None, raw: bytes) -> None:
+    """Reject an edit when the file's raw bytes no longer match *requested*.
+
+    Raises HTTPException(409) on mismatch; a None *requested* skips the check.
+    """
+    if requested is None:
+        return
+    current_hash = _hash_bytes(raw)
+    if current_hash != requested:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"File changed since last read (stale replacement). "
+                f"Expected hash {requested!r}, got {current_hash!r}. "
+                f"Re-read the file, refresh the old_text, and retry."
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Post-edit syntax check
+# ---------------------------------------------------------------------------
+def _detect_checker(path: str) -> list[str] | None:
+    """Return the checker command for the file at *path*, or None."""
+    base = os.path.basename(path).lower()
+    ext = os.path.splitext(path)[1].lower()
+
+    if base == "makefile" or ext in (".mk", ".make"):
+        return ["make", "-f", path, "-n"]
+    if ext == ".py":
+        return ["python3", "-m", "py_compile", path]
+    if ext == ".go":
+        return ["gofmt", path]
+    if ext in (".sh", ".bash"):
+        return ["shellcheck", path]
+    return None
+
+
+async def _post_edit_check(fs, target: str) -> None:
+    """Run a language-appropriate syntax check after an edit.
+
+    Raises HTTPException(400) if the check fails with a real syntax error.
+    Silently skips when no checker is available or the failure is environmental
+    (e.g. missing include file for make).
+    """
+    cmd = _detect_checker(target)
+    if cmd is None:
+        return
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except Exception as exc:
+        log.warning("post-edit check skipped for %s: %s", target, exc)
+        return
+
+    if r.returncode != 0:
+        # make -n can fail because an included .mk file is absent — that's
+        # an environment issue, not a syntax bug; skip silently.
+        if cmd[0] == "make" and "No such file" in (r.stderr or ""):
+            return
+        detail = (r.stderr or r.stdout or "").strip()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Post-edit syntax check failed for {target}:\n{detail}",
+        )
+
+
 @app.get(
     "/files/read",
     operation_id="read_file",
@@ -1027,7 +1128,7 @@ async def read_file(
 
     fs._check_path(target)
     try:
-        return await text_file_response(target, target, start_line, end_line)
+        return await text_file_response(target, target, start_line, end_line, include_hash=True)
     except UnicodeDecodeError:
         pass
 
@@ -1155,14 +1256,24 @@ async def write_file(http_request: Request, request: WriteRequest, fs: UserFS = 
     previous = None
     if not created:
         try:
-            previous = await fs.read_text(target)
+            # Raw bytes, decoded explicitly: text-mode reads would translate
+            # \r\n to \n and corrupt the diff/hash basis for CRLF files.
+            previous = (await fs.read(target)).decode("utf-8")
         except (OSError, UnicodeDecodeError):
             pass
     try:
-        await fs.write(target, request.content)
+        await fs.write_bytes(target, request.content.encode("utf-8"))
     except (OSError, subprocess.CalledProcessError) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    result = {"path": target, "size": len(request.content.encode()), "created": created}
+    await _post_edit_check(fs, target)
+    encoded = request.content.encode("utf-8")
+    result = {
+        "path": target,
+        "size": len(encoded),
+        "created": created,
+        "hash": _hash_bytes(encoded),
+        "content": request.content,
+    }
     # A new file's diff is the content itself, which the caller already has.
     if previous is not None:
         patch = await run_io(edit_patch, target, previous, request.content)
@@ -1251,12 +1362,20 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        content = await fs.read_text(target)
-    except OSError as e:
+        content, raw = await _read_text_bytes(fs, target)
+    except (OSError, UnicodeDecodeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    # Drift guard: verify the raw bytes on disk match the caller's last read.
+    _check_expect_hash(request.expect_hash, raw)
     original = content
 
     for chunk in request.replacements:
+        if not chunk.target:
+            raise HTTPException(
+                status_code=400,
+                detail="Target string must not be empty",
+            )
         if chunk.start_line or chunk.end_line:
             start, end = line_range_offsets(content, chunk.start_line, chunk.end_line)
             search_region = content[start:end]
@@ -1282,11 +1401,18 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
             content = content.replace(chunk.target, chunk.replacement)
 
     try:
-        await fs.write(target, content)
+        await fs.write_bytes(target, content.encode("utf-8"))
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    await _post_edit_check(fs, target)
 
-    result = {"path": target, "size": len(content.encode())}
+    encoded = content.encode("utf-8")
+    result = {
+        "path": target,
+        "size": len(encoded),
+        "hash": _hash_bytes(encoded),
+        "content": content,
+    }
     patch = await run_io(edit_patch, target, original, content)
     if patch is not None:
         result["patch"] = patch
@@ -1300,8 +1426,8 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
     description=(
         "Replace lines [start_line..end_line] with new_content. Supports "
         "block replace, insert-before, and delete (empty new_content). "
-        "If expect is provided, the edit aborts when the live file's lines "
-        "differ from expect, guarding against stale line numbers."
+        "The required expect_hash (from read_file or compute_hash) aborts "
+        "the edit with HTTP 409 if the file has changed since the last read."
     ),
     dependencies=[Depends(verify_api_key)],
     responses={
@@ -1322,9 +1448,12 @@ async def replace_lines(
         raise HTTPException(status_code=404, detail="File not found")
 
     try:
-        content = await fs.read_text(target)
-    except OSError as e:
+        content, raw = await _read_text_bytes(fs, target)
+    except (OSError, UnicodeDecodeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+    # Drift guard: verify the raw bytes on disk match the caller's last read.
+    _check_expect_hash(request.expect_hash, raw)
 
     lines = content.splitlines(keepends=True)
 
@@ -1347,31 +1476,6 @@ async def replace_lines(
 
     start = request.start_line - 1  # 0-indexed lower bound
     end = request.end_line          # exclusive upper bound
-
-    # Drift guard: verify the live lines still match the caller's expectation.
-    if request.expect is not None:
-        # Compare LOGICAL lines, ignoring line-terminator style (CRLF vs LF)
-        # so the guard doesn't false-positive on terminator-only differences.
-        current_logical = [ln.rstrip("\r\n") for ln in lines[start:end]]
-        expect_logical = [ln.rstrip("\r\n") for ln in request.expect.splitlines()]
-        if current_logical != expect_logical:
-            def _diff(a, b):
-                out = []
-                for i in range(max(len(a), len(b))):
-                    av = a[i] if i < len(a) else None
-                    bv = b[i] if i < len(b) else None
-                    mark = "  " if av == bv else "!="
-                    out.append(f"{mark} expected={av!r} actual={bv!r}")
-                return "\n".join(out)
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Expectation mismatch: lines [{request.start_line}..{request.end_line}] "
-                    f"differ from `expect` (compared as logical lines, terminators ignored). "
-                    f"Re-read the file, refresh the line numbers, and retry.\n"
-                    + _diff(expect_logical, current_logical)
-                ),
-            )
 
     # Build the replacement. Empty new_content deletes the range.
     # Detect the file's dominant line terminator so inserted lines match
@@ -1396,15 +1500,158 @@ async def replace_lines(
     updated = "".join(lines)
 
     try:
-        await fs.write(target, updated)
+        await fs.write_bytes(target, updated.encode("utf-8"))
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    await _post_edit_check(fs, target)
 
+    encoded = updated.encode("utf-8")
     return {
         "path": target,
         "replaced_range": [request.start_line, request.end_line],
         "inserted_lines": len(new_lines),
         "new_total_lines": len(lines),
+        "hash": _hash_bytes(encoded),
+        "content": updated,
+    }
+
+
+class ComputeHashRequest(BaseModel):
+    path: str = Field(
+        ...,
+        description="Absolute or relative path to the file to hash.",
+    )
+
+
+@app.post(
+    "/files/compute-hash",
+    operation_id="compute_hash",
+    summary="Compute SHA-256 hash of a file",
+    description="Compute and return the SHA-256 hex digest of the file at the given path. Use this to generate an expect_hash value for replace_file_content or replace_lines, preventing stale-replace corruption.",
+    dependencies=[Depends(verify_api_key)],
+    responses={
+        401: {"description": "Invalid or missing API key."},
+    },
+)
+async def compute_hash(http_request: Request, request: ComputeHashRequest, fs: UserFS = Depends(get_filesystem)):
+    session_id = http_request.headers.get("x-session-id")
+    session_cwd = _get_session_cwd(session_id, fs) if session_id else None
+    target = fs.resolve_path(request.path, cwd=session_cwd)
+    try:
+        data = await fs.read(target)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"File not found: {target}")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"Permission denied: {target}")
+    return {"hash": _hash_bytes(data)}
+
+
+class DiffApplyRequest(BaseModel):
+    path: str = Field(
+        ...,
+        description="Absolute or relative path to the file to patch.",
+    )
+    diff_text: str = Field(
+        ...,
+        description=(
+            "A unified diff (patch) to apply atomically. Supports multiple hunks. "
+            "The @@ headers specify line numbers in 1-indexed format. "
+            "Lines prefixed with '+' are additions, '-' are deletions, ' ' are context."
+        ),
+    )
+    expect_hash: Optional[str] = Field(
+        None,
+        description=(
+            "SHA-256 hex digest of the file content from the last read. "
+            "If provided and differs from current file hash, the operation is rejected "
+            "(HTTP 409). Use this to prevent stale-diff corruption."
+        ),
+    )
+
+
+@app.post(
+    "/files/apply-diff",
+    operation_id="apply_diff",
+    summary="Apply a unified diff (patch) to a file",
+    description=(
+        "Atomically apply a unified diff patch to a file. The diff is parsed into "
+        "hunks, each hunk's old content is verified against the live file before applying, "
+        "and all hunks are applied in reverse order so earlier line numbers stay valid. "
+        "If any hunk fails to match, the entire operation is aborted — no partial edits."
+    ),
+    dependencies=[Depends(verify_api_key)],
+    responses={
+        404: {"description": "File not found."},
+        400: {"description": "Invalid diff or mismatch."},
+        401: {"description": "Invalid or missing API key."},
+        409: {"description": "File changed since last read (stale diff)."},
+    },
+)
+async def apply_diff_endpoint(
+    http_request: Request,
+    request: DiffApplyRequest,
+    fs: UserFS = Depends(get_filesystem),
+):
+    session_id = http_request.headers.get("x-session-id")
+    session_cwd = _get_session_cwd(session_id, fs) if session_id else None
+    target = fs.resolve_path(request.path, cwd=session_cwd)
+    if not await fs.isfile(target):
+        raise HTTPException(status_code=404, detail="File not found")
+
+    try:
+        content, raw = await _read_text_bytes(fs, target)
+    except (OSError, UnicodeDecodeError) as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    # Drift guard: verify the raw bytes on disk match the caller's last read.
+    current_hash = _hash_bytes(raw)
+    if request.expect_hash is not None and request.expect_hash != current_hash:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"File changed since last read (stale diff). "
+                f"Expected hash {request.expect_hash!r}, got {current_hash!r}. "
+                f"Re-read the file and retry."
+            ),
+        )
+
+    # Parse the diff
+    try:
+        diff_result = parse_unified_diff(request.diff_text)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to parse diff: {exc}",
+        )
+
+    if not diff_result.hunks:
+        raise HTTPException(
+            status_code=400,
+            detail="No hunks found in diff text",
+        )
+
+    # Apply the diff
+    try:
+        new_content = _apply_unified_diff(content, diff_result)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Diff application failed: {exc}",
+        )
+
+    try:
+        await fs.write_bytes(target, new_content.encode("utf-8"))
+    except OSError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    await _post_edit_check(fs, target)
+
+    encoded = new_content.encode("utf-8")
+    return {
+        "path": target,
+        "size": len(encoded),
+        "hunks_applied": len(diff_result.hunks),
+        "hash": _hash_bytes(encoded),
+        "content": new_content,
     }
 
 

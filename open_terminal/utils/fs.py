@@ -11,6 +11,7 @@ so that files belong to the provisioned user, not the server process.
 
 import asyncio
 import difflib
+import hashlib
 import os
 import io
 import json
@@ -114,8 +115,13 @@ def read_text_range(path, start_line=None, end_line=None):
     return {"total_lines": total, "content": selected.getvalue()}
 
 
-def _build_text_file_response(path, display_path, start_line=None, end_line=None, normalize_newlines=True):
-    """Build the original JSON response on disk, including arbitrarily long lines."""
+def _build_text_file_response(path, display_path, start_line=None, end_line=None, normalize_newlines=True, include_hash=False):
+    """Build the original JSON response on disk, including arbitrarily long lines.
+
+    When *include_hash* is set, a ``"hash"`` key holding the SHA-256 of the
+    file's raw bytes (regardless of any line-range slice or newline
+    normalization) is appended — the drift guard's canonical basis.
+    """
     fd, temporary = tempfile.mkstemp(suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as output, open(path, encoding="utf-8", newline=None if normalize_newlines else "") as source:
@@ -124,15 +130,19 @@ def _build_text_file_response(path, display_path, start_line=None, end_line=None
             for total, chunk in text_chunks(source):
                 if total >= (start_line or 1) and (end_line is None or total <= end_line):
                     output.write(json.dumps(chunk, ensure_ascii=False)[1:-1])
-            output.write('","total_lines":' + str(total) + '}')
+            output.write('","total_lines":' + str(total))
+            if include_hash:
+                with open(path, "rb") as raw_source:
+                    output.write(',"hash":' + json.dumps(hashlib.sha256(raw_source.read()).hexdigest()))
+            output.write('}')
         return TemporaryFileResponse(temporary, media_type="application/json")
     except BaseException:
         os.unlink(temporary)
         raise
 
 
-async def text_file_response(*args):
-    task = asyncio.create_task(asyncio.to_thread(_build_text_file_response, *args))
+async def text_file_response(*args, **kwargs):
+    task = asyncio.create_task(asyncio.to_thread(_build_text_file_response, *args, **kwargs))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
