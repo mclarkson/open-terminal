@@ -9,7 +9,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
-from open_terminal.env import sanitized_environ
+from open_terminal.env import TERMINAL_COLS, TERMINAL_ROWS, sanitized_environ
 
 try:
     import fcntl
@@ -114,8 +114,9 @@ class PtyRunner(ProcessRunner):
             cwd = None  # Popen runs as parent user — can't chdir into chmod 700 dirs
         master_fd, slave_fd = pty.openpty()
         try:
-            # Set a reasonable default window size (80x24).
-            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            # Default window size from the same configurable geometry as
+            # interactive terminals (OPEN_TERMINAL_TERMINAL_ROWS/COLS).
+            fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", TERMINAL_ROWS, TERMINAL_COLS, 0, 0))
             self._process = subprocess.Popen(
                 command,
                 shell=True,

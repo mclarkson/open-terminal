@@ -14,6 +14,7 @@ import aiofiles.os
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -1069,31 +1070,48 @@ def _detect_checker(path: str) -> list[str] | None:
     return None
 
 
-async def _post_edit_check(fs, target: str) -> None:
-    """Run a language-appropriate syntax check after an edit.
+def _check_content_syntax(target: str, content: bytes) -> None:
+    """Validate *content* with a language-appropriate checker before writing.
 
-    Raises HTTPException(400) if the check fails with a real syntax error.
-    Silently skips when no checker is available or the failure is environmental
-    (e.g. missing include file for make).
+    Runs the checker against a temporary file carrying the target's suffix,
+    so the on-disk file is never mutated when the check fails. Raises
+    HTTPException(400) if the content has a real syntax error. Silently
+    skips when no checker applies, when the checker binary is missing, or
+    when the failure is environmental (e.g. make -n failing because an
+    included .mk file is absent).
     """
     cmd = _detect_checker(target)
     if cmd is None:
         return
+    suffix = os.path.splitext(target)[1].lower()
+    fd, tmp_path = tempfile.mkstemp(suffix=suffix or ".txt", prefix=".ot-check-")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    except Exception as exc:
-        log.warning("post-edit check skipped for %s: %s", target, exc)
-        return
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+        # _detect_checker builds commands from the target path; re-point
+        # them at the temp file so the candidate content is what gets
+        # checked. `make -f <path> -n` keeps its flag position.
+        check_cmd = [tmp_path if part == target else part for part in cmd]
+        try:
+            r = subprocess.run(check_cmd, capture_output=True, text=True, timeout=15)
+        except Exception as exc:
+            log.warning("syntax check skipped for %s: %s", target, exc)
+            return
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
     if r.returncode != 0:
         # make -n can fail because an included .mk file is absent — that's
         # an environment issue, not a syntax bug; skip silently.
-        if cmd[0] == "make" and "No such file" in (r.stderr or ""):
+        if check_cmd[0] == "make" and "No such file" in (r.stderr or ""):
             return
         detail = (r.stderr or r.stdout or "").strip()
         raise HTTPException(
             status_code=400,
-            detail=f"Post-edit syntax check failed for {target}:\n{detail}",
+            detail=f"Syntax check failed for {target}:\n{detail}",
         )
 
 
@@ -1261,11 +1279,13 @@ async def write_file(http_request: Request, request: WriteRequest, fs: UserFS = 
             previous = (await fs.read(target)).decode("utf-8")
         except (OSError, UnicodeDecodeError):
             pass
+    # Syntax-check the candidate before touching disk: a 400 must leave
+    # the file exactly as it was.
+    _check_content_syntax(target, request.content.encode("utf-8"))
     try:
         await fs.write_bytes(target, request.content.encode("utf-8"))
     except (OSError, subprocess.CalledProcessError) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await _post_edit_check(fs, target)
     encoded = request.content.encode("utf-8")
     result = {
         "path": target,
@@ -1400,11 +1420,13 @@ async def replace_file_content(http_request: Request, request: ReplaceRequest, f
         else:
             content = content.replace(chunk.target, chunk.replacement)
 
+    # Syntax-check the candidate before touching disk: a 400 must leave
+    # the file exactly as it was.
+    _check_content_syntax(target, content.encode("utf-8"))
     try:
         await fs.write_bytes(target, content.encode("utf-8"))
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await _post_edit_check(fs, target)
 
     encoded = content.encode("utf-8")
     result = {
@@ -1499,11 +1521,13 @@ async def replace_lines(
     lines[start:end] = new_lines
     updated = "".join(lines)
 
+    # Syntax-check the candidate before touching disk: a 400 must leave
+    # the file exactly as it was.
+    _check_content_syntax(target, updated.encode("utf-8"))
     try:
         await fs.write_bytes(target, updated.encode("utf-8"))
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await _post_edit_check(fs, target)
 
     encoded = updated.encode("utf-8")
     return {
@@ -1639,11 +1663,13 @@ async def apply_diff_endpoint(
             detail=f"Diff application failed: {exc}",
         )
 
+    # Syntax-check the candidate before touching disk: a 400 must leave
+    # the file exactly as it was.
+    _check_content_syntax(target, new_content.encode("utf-8"))
     try:
         await fs.write_bytes(target, new_content.encode("utf-8"))
     except OSError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await _post_edit_check(fs, target)
 
     encoded = new_content.encode("utf-8")
     return {
@@ -2752,12 +2778,19 @@ if ENABLE_TERMINAL:
 
                 if fs.username:
                     # `sudo -i` starts a login shell that resets the
-                    # environment, which wipes the TERM we set below. Re-export
-                    # it inside the spawned command so pagers (less) see a
-                    # usable terminal type instead of empty/unknown/dumb.
+                    # environment, which wipes the TERM we set below. Carry
+                    # it through sudo itself with --preserve-env=TERM so
+                    # pagers (less) see a usable terminal type instead of
+                    # empty/unknown/dumb. An `&& export TERM=...` appended
+                    # after `sudo -i` would only run once the blocking
+                    # login shell exits — never inside the session — and
+                    # any export placed inside the shell is overwritten by
+                    # interactive rc files (e.g. ~/.bashrc) anyway.
                     shell_cmd = [
                         "script", "-qc",
-                        f'sudo -i -u {fs.username} && export TERM={TERMINAL_TERM}',
+                        shlex.join([
+                            "sudo", "--preserve-env=TERM", "-i", "-u", fs.username,
+                        ]),
                         "/dev/null",
                     ]
                     cwd = session_cwd or start_directory(fs.home)

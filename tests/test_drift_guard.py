@@ -234,6 +234,79 @@ class TestDriftGuard(unittest.TestCase):
         self.assertEqual(self.read_bytes(path), b"a\r\nB\r\n")
         self.assertEqual(result["hash"], hashlib.sha256(b"a\r\nB\r\n").hexdigest())
 
+    # -- pre-write syntax check -------------------------------------------
+    # A 400 from the syntax check must leave the on-disk file untouched:
+    # the candidate is checked before any write, not after.
+
+    def test_write_file_bad_python_400_and_file_untouched(self):
+        path = self.write_bytes("good.py", b"x = 1\n")
+        with self.assertRaises(HTTPException) as ctx:
+            run(
+                write_file(
+                    FakeRequest(),
+                    WriteRequest(path=path, content="def broken(:\n"),
+                    self.fs,
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.read_bytes(path), b"x = 1\n")
+
+    def test_write_file_good_python_writes(self):
+        path = self.write_bytes("good.py", b"x = 1\n")
+        result = run(
+            write_file(FakeRequest(), WriteRequest(path=path, content="x = 2\n"), self.fs)
+        )
+        self.assertEqual(result["content"], "x = 2\n")
+        self.assertEqual(self.read_bytes(path), b"x = 2\n")
+
+    def test_write_file_bad_python_new_file_not_created(self):
+        path = os.path.join(self.tmp.name, "new.py")
+        with self.assertRaises(HTTPException) as ctx:
+            run(
+                write_file(
+                    FakeRequest(),
+                    WriteRequest(path=path, content="def broken(:\n"),
+                    self.fs,
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertFalse(os.path.exists(path))
+
+    def test_replace_bad_python_400_and_file_untouched(self):
+        path = self.write_bytes("mod.py", b"x = 1\n")
+        with self.assertRaises(HTTPException) as ctx:
+            run(
+                replace_file_content(
+                    FakeRequest(),
+                    ReplaceRequest(
+                        path=path,
+                        replacements=[
+                            ReplacementChunk(target="x = 1", replacement="def broken(:")
+                        ],
+                        expect_hash=hashlib.sha256(b"x = 1\n").hexdigest(),
+                    ),
+                    self.fs,
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.read_bytes(path), b"x = 1\n")
+
+    def test_apply_diff_bad_python_400_and_file_untouched(self):
+        path = self.write_bytes("mod.py", b"x = 1\n")
+        with self.assertRaises(HTTPException) as ctx:
+            run(
+                apply_diff_endpoint(
+                    FakeRequest(),
+                    DiffApplyRequest(
+                        path=path,
+                        diff_text="@@ -1 +1 @@\n-x = 1\n+def broken(:",
+                    ),
+                    self.fs,
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(self.read_bytes(path), b"x = 1\n")
+
     def test_apply_diff_stale_hash_409_and_file_untouched(self):
         path = self.write_bytes("f.txt", b"a\nb\n")
         with self.assertRaises(HTTPException) as ctx:

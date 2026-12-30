@@ -91,15 +91,23 @@ TERMINAL_TERM = os.environ.get(
 # Default pty geometry for spawned shells. A wide-enough width avoids the
 # line-wrapping that fragments long output (e.g. git log) into many short
 # chunks, which is a common trigger for terminal desync.
-TERMINAL_ROWS = int(os.environ.get(
-    "OPEN_TERMINAL_TERMINAL_ROWS",
-    config.get("terminal_rows", 50),
-))
+def _terminal_dimension(var: str, key: str, default: int) -> int:
+    """Resolve a PTY dimension from env/TOML, falling back to *default*.
 
-TERMINAL_COLS = int(os.environ.get(
-    "OPEN_TERMINAL_TERMINAL_COLS",
-    config.get("terminal_cols", 200),
-))
+    Bad values (non-numeric or non-positive) are ignored rather than
+    crashing import — a typo'd env var must not take the server down.
+    """
+    raw = os.environ.get(var, config.get(key, default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+TERMINAL_ROWS = _terminal_dimension("OPEN_TERMINAL_TERMINAL_ROWS", "terminal_rows", 50)
+
+TERMINAL_COLS = _terminal_dimension("OPEN_TERMINAL_TERMINAL_COLS", "terminal_cols", 200)
 
 EXECUTE_TIMEOUT: float | None = None
 _execute_timeout = os.environ.get(
