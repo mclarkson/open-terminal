@@ -4,6 +4,37 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [This Fork]
+
+### Added
+
+- **Drift guard (`expect_hash`)**: `replace_file_content` and `replace_lines`
+  require the SHA-256 of the file's raw bytes from the last read
+  (`read_file` now returns a `hash`, or use the new `compute_hash` tool).
+  Edits against stale content are rejected with HTTP 409 instead of
+  corrupting the file. All edit responses return the post-edit `hash` and
+  `content` so edits can be chained without re-reading.
+- **`/files/apply-diff`** (`apply_diff`): atomically apply a unified diff,
+  verifying each hunk against the live file before writing; optional
+  `expect_hash` for drift protection.
+- **Post-edit syntax check**: after an edit, `.py` files are checked with
+  `py_compile`, `.go` with `gofmt`, `.sh`/`.bash` with `shellcheck`, and
+  Makefiles with `make -n`; real syntax errors return HTTP 400.
+
+### Changed
+
+- File reads/writes in the edit handlers now go through raw bytes, so CRLF
+  files keep their line endings instead of being silently converted to LF.
+- The legacy `expect` field on `replace_lines` was replaced by the required
+  `expect_hash`.
+
+### Fixed
+
+- `replace_lines`: append detected line terminator to inserted lines, and
+  preserve trailing-newline state.
+- Reject empty target strings in `replace_file_content`.
+- Legacy `old_text`/`new_text` key aliases accepted on replacement chunks.
+
 ## [0.19.4] - 2026-12-17
 
 ### Added
@@ -669,12 +700,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Stopped background commands remain available for five minutes so you can check their output and exit code. They stay marked as killed instead of changing to done.
 - Checking for new command output after reading only the latest lines no longer repeats older output. Checks also keep their place when an oversized log has its oldest output removed, and report when output was discarded.
 - Reading command output while an oversized log is being shortened no longer returns a partially rewritten log. Commands are marked done only after their final output has been saved, including when the log was shortened during the run.
-## [This Fork]
-
-### Added
-
-- New LLM-exposed endpoint `/files/replace-lines` (`operation_id="replace_lines"`) for deterministic line-range edits. It replaces lines `[start_line..end_line]` with `new_content`, supporting block replace, insert-before (single-line range), and delete (empty `new_content`). An optional `expect` field acts as a drift guard: if provided, the edit aborts when the live file's lines differ from `expect`, protecting against stale line numbers that previously caused subtle corruption.
-
 ## [0.12.3] - 2026-08-27
 
 ### Added
